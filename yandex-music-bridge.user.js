@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Yandex Music Link-Parser Bridge
 // @namespace    http://oterworlds.xyz/
-// @version      10.1
-// @description  Автоматическая отправка текущего трека из Яндекс Музыки в OBS
+// @version      10.2
+// @description  Автоматическая отправка текущего трека из Яндекс Музыки в OBS (Улучшенная стабильность v10.2)
 // @author       oter-dev
 // @match        https://music.yandex.ru/*
 // @connect      yandex-bridge.kirillselivonchik0.workers.dev
@@ -18,7 +18,7 @@
     'use strict';
 
     const WORKER_URL = 'https://yandex-bridge.kirillselivonchik0.workers.dev/';
-    const HEARTBEAT_MS = 8000;
+    const HEARTBEAT_MS = 6000;
 
     let lastStateKey = '';
     let lastSentAt = 0;
@@ -34,7 +34,7 @@
             url: WORKER_URL,
             headers: { 'Content-Type': 'application/json' },
             data: JSON.stringify(data),
-            timeout: 5000,
+            timeout: 4000,
             onload: function (res) {
                 isSending = false;
                 if (res.status < 200 || res.status >= 300) {
@@ -52,7 +52,10 @@
 
     function normalizeCover(url) {
         if (!url) return '';
-        return String(url).replace(/(?:\/m?\d+x\d+|%%)(?=[?#]|$)/, (m) =>
+        // Подменяем размер обложки на качественный 400x400
+        let cleanUrl = String(url).replace(/^url\(['"]?/, '').replace(/['"]?\)$/, '');
+        if (cleanUrl.startsWith('//')) cleanUrl = 'https:' + cleanUrl;
+        return cleanUrl.replace(/(?:\/m?\d+x\d+|%%)(?=[?#]|$)/, (m) =>
             m.startsWith('/') ? '/400x400' : '400x400'
         );
     }
@@ -88,86 +91,66 @@
     }
 
     function findPlayerBar() {
-        const directSelectors = [
-            '[class*="PlayerBarDesktop"]',
-            '[class*="PlayerBar_root"]',
+        // Расширенный поиск панели плеера внизу страницы
+        const selectors = [
             '[class*="PlayerBar"]',
-            '[data-testid*="PLAYER_BAR" i]',
-            '[data-test-id*="PLAYER_BAR" i]'
+            '[data-testid*="PLAYER" i]',
+            'footer',
+            '.bar'
         ];
-
-        for (const sel of directSelectors) {
-            const el = document.querySelector(sel);
-            if (el && el.querySelector('button')) return el;
-        }
-
-        const control = document.querySelector(
-            '[data-testid*="NEXT_TRACK" i], [data-test-id*="NEXT_TRACK" i], ' +
-            'button[aria-label*="Следующ" i], button[aria-label*="Next" i], ' +
-            'footer [role="slider"], footer input[type="range"]'
-        );
-
-        if (control) {
-            let el = control.parentElement;
-            while (el && el !== document.body) {
-                const r = el.getBoundingClientRect();
-                if (r.width >= window.innerWidth * 0.45 && r.height <= 220 && el.querySelectorAll('button').length >= 2) {
+        for (const sel of selectors) {
+            const elements = document.querySelectorAll(sel);
+            for (const el of elements) {
+                if (el.querySelector('button') && (el.querySelector('a[href*="/track/"]') || el.textContent.length > 5)) {
                     return el;
                 }
-                el = el.parentElement;
             }
         }
-
-        const legacy = document.querySelector('.player-controls');
-        if (legacy) return legacy.closest('.bar, footer, div') || legacy.parentElement;
-
-        return null;
+        return document.body;
     }
 
     function getDomState(playerBar) {
         if (!playerBar) return { title: '', artist: '', cover: '', isPlaying: null };
 
+        // Надежный поиск названия трека
         let title = '';
-        const titleEl =
-            playerBar.querySelector('a[href*="/track/"]') ||
-            playerBar.querySelector('a[href*="/album/"]') ||
-            playerBar.querySelector('[class*="Meta_title" i], [class*="TrackTitle" i]');
+        const titleEl = playerBar.querySelector('a[href*="/track/"], [class*="TrackTitle"], [class*="Title"]');
         if (titleEl) title = titleEl.textContent.trim();
 
+        // Надежный поиск исполнителей
         let artist = '';
         const artistLinks = Array.from(playerBar.querySelectorAll('a[href*="/artist/"]'));
         if (artistLinks.length > 0) {
             artist = [...new Set(artistLinks.map((a) => a.textContent.trim()).filter(Boolean))].join(', ');
         } else {
-            const artistEl = playerBar.querySelector('[class*="Meta_artists" i], [class*="artists" i]');
+            const artistEl = playerBar.querySelector('[class*="Artist"], [class*="subtitle"]');
             if (artistEl) artist = artistEl.textContent.trim();
         }
 
+        // Поиск обложки
         let cover = '';
-        const imgEl = playerBar.querySelector(
-            'img[src*="get-music-cover"], img[src*="avatars.yandex.net"], img[srcset*="avatars.yandex.net"]'
-        );
-        if (imgEl) cover = imgEl.currentSrc || imgEl.src || '';
+        const imgEl = playerBar.querySelector('img[src*="get-music-cover"], img[src*="avatars.yandex.net"], div[style*="avatars.yandex.net"]');
+        if (imgEl) {
+            cover = imgEl.src || imgEl.currentSrc || '';
+            if (!cover && imgEl.style) {
+                const bg = imgEl.style.backgroundImage;
+                const match = bg.match(/url\(['"]?(.*?)['"]?\)/);
+                if (match) cover = match[1];
+            }
+        }
 
+        // Определение статуса воспроизведения (Играет / Пауза)
         let isPlaying = null;
-        if (
-            playerBar.querySelector(
-                '[data-testid*="PAUSE" i], [data-test-id*="PAUSE" i], ' +
-                'button[aria-label*="Пауза" i], button[aria-label*="Pause" i], ' +
-                'button use[href*="pause" i], button use[xlink\\:href*="pause" i], ' +
-                '.player-controls__btn_pause'
-            )
-        ) {
-            isPlaying = true;
-        } else if (
-            playerBar.querySelector(
-                '[data-testid*="PLAY" i], [data-test-id*="PLAY" i], ' +
-                'button[aria-label*="Воспроизвест" i], button[aria-label*="Слушать" i], button[aria-label*="Play" i], ' +
-                'button use[href*="play" i], button use[xlink\\:href*="play" i], ' +
-                '.player-controls__btn_play'
-            )
-        ) {
-            isPlaying = false;
+        const playPauseBtn = playerBar.querySelector('[data-testid*="PLAY"], [data-testid*="PAUSE"], button[aria-label*="Пауза"], button[aria-label*="Воспроизвести"], button[aria-label*="Play"], button[aria-label*="Pause"]');
+        
+        if (playPauseBtn) {
+            const label = (playPauseBtn.getAttribute('aria-label') || '').toLowerCase();
+            const html = playPauseBtn.innerHTML.toLowerCase();
+            if (label.includes('пауза') || label.includes('pause') || html.includes('pause')) {
+                isPlaying = true;
+            } else if (label.includes('воспроизвест') || label.includes('слушать') || label.includes('play') || html.includes('play')) {
+                isPlaying = false;
+            }
         }
 
         return { title, artist, cover, isPlaying };
@@ -178,7 +161,7 @@
         const playerBar = findPlayerBar();
         const dom = getDomState(playerBar);
 
-        const title = dom.title || ms.title;
+        const title = dom.title || ms.title || '';
         const artist = dom.artist || ms.artist || 'Яндекс Музыка';
         const cover = normalizeCover(dom.cover || ms.cover);
 
@@ -187,6 +170,9 @@
             isPlaying = dom.isPlaying;
         } else if (ms.playbackState === 'playing') {
             isPlaying = true;
+        } else {
+            // Если явных признаков паузы нет, но трек есть — считаем играющим
+            isPlaying = Boolean(title);
         }
 
         return { title, artist, cover, isPlaying };
@@ -207,29 +193,35 @@
                 lastSentAt = now;
                 sendData(currentData);
                 if (changed) {
-                    console.log('[OBS Bridge] Трек обновлён:', currentData);
+                    console.log('[OBS Bridge v10.2] Трек обновлен:', currentData);
                 }
             }
         } catch (e) {
-            console.error('[OBS Bridge] Ошибка:', e);
+            console.error('[OBS Bridge] Ошибка сбора трека:', e);
         }
     }
 
+    // Наблюдатель за изменениями DOM на странице (мгновенная реакция)
     if (document.body) {
         const observer = new MutationObserver(() => {
             clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(() => checkTrack(false), 250);
+            debounceTimer = setTimeout(() => checkTrack(false), 150);
         });
         observer.observe(document.body, {
             childList: true,
             subtree: true,
             attributes: true,
-            attributeFilter: ['class', 'aria-label', 'src', 'href']
+            attributeFilter: ['class', 'aria-label', 'src', 'href', 'style']
         });
     }
 
-    setInterval(() => checkTrack(false), 1000);
-    document.addEventListener('visibilitychange', () => checkTrack(true));
+    // Регулярный опрос для надежности (каждые 500мс)
+    setInterval(() => checkTrack(false), 500);
+    
+    // При возвращении во вкладку принудительно шлем актуальный статус
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) checkTrack(true);
+    });
 
-    console.info('[OBS Bridge] v10.1 запущен');
+    console.info('[OBS Bridge] v10.2 успешно инициализирован');
 })();
