@@ -1,10 +1,14 @@
 // ==UserScript==
 // @name         Yandex Music Link-Parser Bridge
 // @namespace    http://oterworlds.xyz/
-// @version      11.0
+// @version      11.1
 // @description  Отправка трека, статуса и таймкодов из Яндекс Музыки в OBS в реальном времени
 // @author       oter-dev
 // @match        https://music.yandex.ru/*
+// @match        https://music.yandex.by/*
+// @match        https://music.yandex.kz/*
+// @match        https://music.yandex.com/*
+// @match        https://music.yandex.ua/*
 // @connect      yandex-bridge.kirillselivonchik0.workers.dev
 // @updateURL    https://raw.githubusercontent.com/oter-dev/denmiten-music/main/yandex-music-bridge.user.js
 // @downloadURL  https://raw.githubusercontent.com/oter-dev/denmiten-music/main/yandex-music-bridge.user.js
@@ -32,9 +36,17 @@
     let pendingData = null;
     let debounceTimer = null;
 
+    function queryFirst(root, selectors) {
+        if (!root) return null;
+        for (const sel of selectors) {
+            const el = root.querySelector(sel);
+            if (el) return el;
+        }
+        return null;
+    }
+
     function sendData(data) {
         if (isSending) {
-            // Сохраняем самое свежее состояние, чтобы не потерять смену трека или паузу
             pendingData = data;
             return;
         }
@@ -88,7 +100,6 @@
     function parseTimeToSeconds(str) {
         if (!str || typeof str !== 'string') return null;
         const clean = str.trim();
-        // Игнорируем отрицательное оставшееся время (например "-1:20")
         if (clean.startsWith('-')) return null;
         const match = clean.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
         if (!match) return null;
@@ -186,6 +197,7 @@
             '[class*="PlayerBarDesktop"]',
             '[class*="PlayerBarMobile"]',
             '[class*="PlayerBar"]',
+            '[data-test-id*="PLAYER" i]',
             '[data-testid*="PLAYER" i]',
             'footer',
             '.bar'
@@ -207,7 +219,6 @@
         let position = null;
         let duration = null;
 
-        // 1. Попытка взять точные значения со слайдера
         const slider = playerBar.querySelector('[role="slider"], input[type="range"]');
         if (slider) {
             const val = Number(slider.getAttribute('aria-valuenow') ?? slider.value);
@@ -218,7 +229,6 @@
             }
         }
 
-        // 2. Считывание видимых таймкодов вида "1:12" и "2:33"
         const timeCandidates = [];
         const nodes = playerBar.querySelectorAll('span, div, time');
         for (const node of nodes) {
@@ -233,7 +243,6 @@
             const domPos = timeCandidates[0];
             const domDur = timeCandidates[timeCandidates.length - 1];
             if (domDur >= domPos && domDur > 0) {
-                // Если слайдер был в процентах (0..100) или не найден — берём DOM-таймкоды
                 if (duration === null || Math.abs(duration - domDur) > 2) {
                     position = domPos;
                     duration = domDur;
@@ -252,7 +261,13 @@
         }
 
         let title = '';
-        const titleEl = playerBar.querySelector('a[href*="/track/"], [class*="Meta_title"], [class*="TrackTitle"], [class*="Title"]');
+        const titleEl = queryFirst(playerBar, [
+            '[data-test-id="TRACK_TITLE"]',
+            '[data-testid="TRACK_TITLE"]',
+            'a[href*="/track/"]',
+            '[class*="Meta_title"]',
+            '[class*="TrackTitle"]'
+        ]);
         if (titleEl) title = titleEl.textContent.trim();
 
         let artist = '';
@@ -260,12 +275,22 @@
         if (artistLinks.length > 0) {
             artist = [...new Set(artistLinks.map((a) => a.textContent.trim()).filter(Boolean))].join(', ');
         } else {
-            const artistEl = playerBar.querySelector('[class*="Meta_artists"], [class*="Artist"], [class*="subtitle"]');
+            const artistEl = queryFirst(playerBar, [
+                '[class*="Meta_artists"]',
+                '[class*="SeparatedArtists"]',
+                '[class*="Artist"]',
+                '[class*="subtitle"]'
+            ]);
             if (artistEl) artist = artistEl.textContent.trim();
         }
 
         let cover = '';
-        const imgEl = playerBar.querySelector('img[src*="get-music-cover"], img[src*="avatars.yandex.net"], div[style*="avatars.yandex.net"], [class*="Cover"] img');
+        const imgEl = queryFirst(playerBar, [
+            'img[src*="avatars.yandex.net"]',
+            'img[src*="get-music-cover"]',
+            '[class*="Cover"] img',
+            'div[style*="avatars.yandex.net"]'
+        ]);
         if (imgEl) {
             cover = imgEl.src || imgEl.currentSrc || '';
             if (!cover && imgEl.style) {
@@ -276,16 +301,24 @@
         }
 
         let isPlaying = null;
-        const playPauseBtn = playerBar.querySelector(
-            '[data-testid*="PLAY"], [data-testid*="PAUSE"], button[aria-label*="Пауза"], button[aria-label*="Воспроизвести"], button[aria-label*="Play"], button[aria-label*="Pause"]'
-        );
+        const playPauseBtn = queryFirst(playerBar, [
+            '[data-test-id*="PAUSE"]',
+            '[data-test-id*="PLAY"]',
+            '[data-testid*="PAUSE"]',
+            '[data-testid*="PLAY"]',
+            'button[aria-label*="Пауза"]',
+            'button[aria-label*="Воспроизвести"]',
+            'button[aria-label*="Pause"]',
+            'button[aria-label*="Play"]'
+        ]);
 
         if (playPauseBtn) {
             const label = (playPauseBtn.getAttribute('aria-label') || '').toLowerCase();
+            const testId = (playPauseBtn.getAttribute('data-test-id') || playPauseBtn.getAttribute('data-testid') || '').toLowerCase();
             const html = playPauseBtn.innerHTML.toLowerCase();
-            if (label.includes('пауза') || label.includes('pause') || html.includes('pause')) {
+            if (label.includes('пауза') || label.includes('pause') || testId.includes('pause') || html.includes('pause')) {
                 isPlaying = true;
-            } else if (label.includes('воспроизвест') || label.includes('слушать') || label.includes('play') || html.includes('play')) {
+            } else if (label.includes('воспроизвест') || label.includes('слушать') || label.includes('play') || testId.includes('play') || html.includes('play')) {
                 isPlaying = false;
             }
         }
@@ -319,7 +352,6 @@
             isPlaying = Boolean(title);
         }
 
-        // Приоритет источников прогресса: audio (точность до мс) -> externalAPI -> DOM
         let position = 0;
         let duration = 0;
 
@@ -352,7 +384,6 @@
             const playChanged = current.isPlaying !== lastSentPlaying;
             const durationChanged = Math.abs(current.duration - lastSentDuration) > 1;
 
-            // Ожидаемая позиция с учётом прошедшего времени, если не было перемотки
             const elapsedSec = lastSentPlaying ? (now - lastSentAt) / 1000 : 0;
             const expectedPosition = lastSentPosition + elapsedSec;
             const seekDetected = Math.abs(current.position - expectedPosition) > SEEK_THRESHOLD_SEC;
@@ -369,7 +400,7 @@
                 sendData(current);
 
                 if (metaChanged) {
-                    console.log('[OBS Bridge v11.0] Трек обновлён:', current);
+                    console.log('[OBS Bridge v11.1] Трек обновлён:', current);
                 }
             }
         } catch (e) {
@@ -396,5 +427,5 @@
         if (!document.hidden) checkTrack(true);
     });
 
-    console.info('[OBS Bridge] v11.0 успешно инициализирован');
+    console.info('[OBS Bridge] v11.1 успешно инициализирован');
 })();
